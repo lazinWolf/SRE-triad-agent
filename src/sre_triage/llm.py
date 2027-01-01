@@ -17,23 +17,32 @@ from typing import Any
 
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
-from google.adk.models import BaseLlm  # noqa: E402
-from google.adk.models.lite_llm import LiteLlm  # noqa: E402
-from google.adk.models.llm_request import LlmRequest  # noqa: E402
-from google.adk.models.llm_response import LlmResponse  # noqa: E402
-from pydantic import PrivateAttr  # noqa: E402
+from google.adk.models import BaseLlm  
+from google.adk.models.lite_llm import LiteLlm 
+from google.adk.models.llm_request import LlmRequest  
+from google.adk.models.llm_response import LlmResponse  
+from pydantic import PrivateAttr 
 
-from .config import Settings  # noqa: E402
+from .config import Settings 
+
+import litellm  # noqa: E402
+
+litellm.suppress_debug_info = True  # no "Provider List" banner for models missing from the price table
 
 log = logging.getLogger(__name__)
 
 PROVIDER_KEYS = {"gemini": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY",
                  "openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
 SUGGESTED_MODELS = [
-    "gemini/gemini-3.5-flash", "gemini/gemini-flash-latest", "gemini/gemini-3.5-flash-lite",
+    "gemini/gemini-3.5-flash-lite", "vertex_ai/gemini-3.5-flash-lite", "vertex_ai/gemini-3.1-flash-lite",
+    "gemini/gemini-3.5-flash", "gemini/gemini-flash-latest",
     "gemini/gemini-3.1-flash-lite", "groq/openai/gpt-oss-120b", "groq/qwen/qwen3.8-27b",
-    "openrouter/nvidia/nemotron-3-super-120b-a12b:free",
 ]
+
+
+def takes_temperature(model: str) -> bool:
+    """False for Claude models (they answer 400 to any non-default temperature) and Gemini (3+ deprecates it)."""
+    return "claude" not in model and "gemini" not in model
 
 
 def has_key(model: str) -> bool:
@@ -68,7 +77,7 @@ class FallbackLlm(BaseLlm):
         self._models = []
         for name in models:
             kwargs: dict[str, Any] = {"timeout": 60, "num_retries": 0}
-            if not name.startswith("gemini/gemini-3"):  # Gemini 3 deprecates sampling parameters
+            if takes_temperature(name):
                 kwargs["temperature"] = settings.temperature
             self._models.append(LiteLlm(model=name, **kwargs))
 
@@ -86,6 +95,8 @@ class FallbackLlm(BaseLlm):
                         continue
                 request = llm_request.model_copy(deep=True)
                 request.model = inner.model
+                if request.config and not takes_temperature(inner.model):  # e.g. the guardrail classifier asks for 0
+                    request.config.temperature = None
                 if inner.model.startswith("groq/"):  # Groq rejects reasoning text in the history
                     for content in request.contents:
                         content.parts = [p for p in content.parts or [] if not p.thought or p.function_call] or content.parts

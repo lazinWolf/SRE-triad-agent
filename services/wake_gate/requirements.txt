@@ -1,0 +1,5 @@
+fastapi>=0.115.0
+uvicorn>=0.32.0
+httpx>=0.28.0
+google-auth>=2.35.0
+requests>=2.32.0
