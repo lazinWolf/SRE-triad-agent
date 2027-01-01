@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 import random
 import sys
@@ -10,8 +11,35 @@ import threading
 import time
 from pathlib import Path
 
-import pandas as pd
 import streamlit as st
+
+st.set_page_config(page_title="SRE Incident Triage", page_icon="🚨", layout="wide")
+
+
+def require_login() -> None:
+    expected_pass = os.getenv("SRE_UI_PASSWORD", "")
+    if not expected_pass or st.session_state.get("authenticated"):
+        return
+    expected_user = os.getenv("SRE_UI_USERNAME", "sre")
+    _, col, _ = st.columns([1, 1.2, 1])
+    with col:
+        st.title("🚨 SRE Incident Triage")
+        st.caption("Sign in to access the dashboard.")
+        with st.form("login_form"):
+            username = st.text_input("Username")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign in", type="primary", use_container_width=True)
+        if submitted:
+            if hmac.compare_digest(username, expected_user) and hmac.compare_digest(password, expected_pass):
+                st.session_state["authenticated"] = True
+                st.rerun()
+            st.error("Invalid username or password.")
+    st.stop()
+
+
+require_login()
+
+import pandas as pd  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # allow `streamlit run` without installing
 
@@ -35,8 +63,6 @@ KIND_ICON = {"node": "▶", "agent": "🤖", "tool": "🔧", "thought": "💭", 
              "critique": "🧐", "approval": "✋", "action": "🛠️", "result": "📊", "a2a": "🔗", "guardrail": "🛡️",
              "error": "❌"}
 GUARD_PROMPTS = PROJECT_ROOT / "tests" / "data" / "guardrail_prompts.jsonl"
-
-st.set_page_config(page_title="SRE Incident Triage", page_icon="🚨", layout="wide")
 
 
 @st.cache_resource
@@ -136,6 +162,10 @@ def sidebar() -> tuple[str, str]:
         "multi": "Multi-agent (coordinator + specialists + review board)", "single": "Single agent (baseline)"}[m])
     st.sidebar.caption("Inject faults on the Fault lab page (operator only, agents never see it).")
     observability_links()
+    if os.getenv("SRE_UI_PASSWORD") and st.session_state.get("authenticated"):
+        if st.sidebar.button("Sign out", use_container_width=True):
+            st.session_state["authenticated"] = False
+            st.rerun()
     return model, mode
 
 

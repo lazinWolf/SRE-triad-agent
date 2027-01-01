@@ -31,10 +31,14 @@ def page(name: str, **kwargs) -> AppTest:
     """Load the dashboard without rendering its default page, then render only the page function `name`."""
     script = f"""
 import streamlit as st
-st.navigation = lambda pages, **_: type("Nav", (), {{"run": lambda self: None}})()
-ui = {{"__file__": {UI!r}, "__name__": "__main__"}}
-exec(compile(open({UI!r}).read(), {UI!r}, "exec"), ui)
-ui[{name!r}]()
+_orig = st.navigation
+try:
+    st.navigation = lambda pages, **_: type("Nav", (), {{"run": lambda self: None}})()
+    ui = {{"__file__": {UI!r}, "__name__": "__main__"}}
+    exec(compile(open({UI!r}).read(), {UI!r}, "exec"), ui)
+    ui[{name!r}]()
+finally:
+    st.navigation = _orig
 """
     return AppTest.from_string(script, default_timeout=60).run()
 
@@ -200,3 +204,27 @@ def test_evaluation_page_renders_a_run(data_dir, monkeypatch):
     assert summary["total s"][1] == "120.5 s" and summary["cost usd total"][0].startswith("$")
     assert list(at.dataframe[-1].value["scenario"]) == ["cart_cpu_limit", "healthy_control"]
     assert any("multi beats single" in m.value for m in at.markdown)
+
+
+def test_login_gate_blocks_until_valid_credentials(data_dir, monkeypatch):
+    monkeypatch.setenv("SRE_UI_USERNAME", "sre")
+    monkeypatch.setenv("SRE_UI_PASSWORD", "test-secret")
+    at = AppTest.from_file(UI, default_timeout=60).run()
+    assert not at.exception
+    assert [t.label for t in at.text_input] == ["Username", "Password"]
+    assert any("Sign in to access the dashboard." in c.value for c in at.caption)
+    assert not any("No cases yet" in i.value for i in at.info)
+
+    at.text_input[0].input("sre")
+    at.text_input[1].input("wrong")
+    at.button[0].click().run()
+    assert not at.exception
+    assert any("Invalid username or password." in e.value for e in at.error)
+
+    at.text_input[0].input("sre")
+    at.text_input[1].input("test-secret")
+    at.button[0].click().run()
+    assert not at.exception
+    assert not any("Sign in to access the dashboard." in c.value for c in at.caption)
+    assert any(t.value.startswith("🚨") for t in at.title)
+    assert any("No cases yet" in i.value for i in at.info)

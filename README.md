@@ -10,6 +10,10 @@ ADK's LiteLLM integration, so any LiteLLM model works. The dashboard is Streamli
 stored in SQLite. One agent, the review board, is a CrewAI crew that the workflow calls over the A2A protocol.
 ADK and CrewAI are the only agent frameworks used.
 
+> **Live demo:** https://sre-triage-gate-46950177847.asia-south1.run.app
+>
+> Served behind a scale-to-zero Cloud Run wake gate (`services/wake_gate/`). If the GCP VM is asleep (it powers off after 30 minutes idle to keep costs near zero), click **Wake Up Environment (~3 min)** and you will be redirected automatically to the dashboard login screen once healthy.
+
 ## What happens in one incident
 
 1. A fault is injected into the shop (or a real one happens). Prometheus rules raise an alert.
@@ -90,7 +94,7 @@ A second mode, `single`, runs one agent with all 16 tools and no review. It is t
 | 8 | Security and guardrails | See the guardrails section below: input screening, tool-output checks, evidence checks, remediation allowlist, human approval, rollback | `guardrails.py`, `remediation.py`, `agents.py` |
 | 9 | Observability and tracing | Langfuse SDK. ADK's OpenTelemetry spans (nodes, agents, model calls with tokens, tools) are exported. Each case is one Langfuse session, each model call carries the model that answered and its cost, and outcome, evaluation and operator ratings are sent as scores. Active once the `LANGFUSE_*` keys are set | `tracing.py`, `callbacks.py` |
 | 10 | Evaluation | `sre-triage eval --suite quick` or `full` measures performance, cost and running time and writes `data/eval/<run>/report.md` | `evaluation.py`, `cli.py` |
-| 11 | Deployment | `compose.yaml` runs the dashboard, the MCP servers and the reviewer as containers next to the demo on one VM. Built and run locally. The target is a GCP Compute Engine VM. **The cloud deployment has not been done yet** | `compose.yaml`, `Dockerfile`, `services/crew_reviewer/Dockerfile` |
+| 11 | Deployment | `compose.yaml` runs the dashboard, the MCP servers and the reviewer as containers next to the demo on one VM. Deployed and verified end to end on a GCP Compute Engine VM (`n2-standard-4`, Vertex AI via VM service account, optional HTTPS via Caddy + `sslip.io` with an HTML login gate) | `compose.yaml`, `Dockerfile`, `services/crew_reviewer/Dockerfile` |
 
 ## Setup and run
 
@@ -335,17 +339,21 @@ this low-traffic demo. They can still be investigated when an operator opens the
 
 Run it yourself with `uv run sre-triage eval --suite quick`. The report is `data/eval/<run>/report.md`.
 
-## Deployment on GCP (prepared and tested in containers locally, cloud not done yet)
+## Deployment on GCP
 
 `compose.yaml` runs the dashboard, the MCP servers and the CrewAI review board as three containers next to the
 demo on one Compute Engine VM. Models come from Vertex AI through the VM's service account, so no key file goes to
-the VM. Checked on the development machine (17 Nov 2026): the images build, `doctor` passes inside the dashboard
-container (MCP over the Docker network, the review board over A2A, Langfuse), all dashboard pages load, and a full
-fault scenario ran from the container. Vertex AI answered for `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite` and
-`gemini-3.5-flash` in project `sre-triad-agent` (location `global`). Vertex serves Gemini from shared capacity, so
-a busy moment answers 429 (`gemini-3.5-flash` did once); the fallback chain then uses the next model.
-A full fault case ran on `vertex_ai/gemini-3.5-flash-lite` for every agent and the CrewAI review board
-(`payment_memory_limit`, multi-agent): correct diagnosis, fix applied, recovered, 21 model calls, $0.019, 198 s.
+the VM. Deployed and verified on GCP (`sre-triage` VM, `n2-standard-4` in `asia-south1-b`, project
+`sre-triad-agent`, location `global`): the images build, `doctor` passes all 13 checks inside the dashboard
+container (Prometheus, container metrics, Jaeger, OpenSearch, Docker, flagd, alert rules, standard config, MCP
+servers over the Docker network, the CrewAI review board over A2A, Langfuse, model keys, and Vertex AI
+credentials). Vertex serves Gemini from shared capacity, so a busy moment answers 429 (`gemini-3.5-flash` did
+once); the fallback chain then uses the next model.
+
+Verified end to end on `vertex_ai/gemini-3.5-flash-lite` for every agent and the CrewAI review board:
+- Local container check (`payment_memory_limit`, multi-agent): correct diagnosis, fix applied, recovered, 21 model calls, $0.019, 198 s.
+- Live GCP browser test (`cart_cpu_limit_decoys`, multi-agent, case `1223-133657-c94d`): detected cascading latency across `cart`, `frontend`, and `checkout`; overruled a memory-anchored `traces` specialist (`cache_failure`) using `metrics` and `logs_changes`; ignored both harmless decoys (`emitRawPii=on`, `recommendation` CPU `0.75`); self-corrected one rejected `submit_plan` schema error; passed CrewAI A2A review (`accept`, low risk); applied and verified recovery (24.5 s to diagnosis, 100.5 s total including the 75 s settle wait, 24 LLM calls, 64,214 tokens, $0.0223); and saved the verified incident to long-term memory.
+- Scale-to-zero wake-on-demand: `services/wake_gate/` runs on Cloud Run (`min-instances=0`, `https://sre-triage-gate-46950177847.asia-south1.run.app`) with instance-scoped Compute Engine IAM to start the VM on demand (no static IP required). On the VM, `sre-triage-boot.service` updates Caddy for the current ephemeral IP and brings up the demo + triage containers, and `sre-triage-idle.timer` powers the VM off after 30 minutes of inactivity.
 
 What goes to the VM: `git archive` of the last commit. `.gitattributes` leaves out `.claude/`, `synopses/` and
 `final-req.md`; untracked files (`.env`, `data/`, `.venv/`, the demo checkout) are never in it. The images get
@@ -405,10 +413,13 @@ What the tunnel opens (the dashboard sidebar links to all of them):
 | http://localhost:8090/ | the shop |
 | Langfuse Cloud (`LANGFUSE_BASE_URL`) | agent traces, cost and scores; no tunnel needed |
 
-- Do not open ports to the internet. The dashboard has no login and the app can change containers through the
-  Docker socket. `compose.yaml` binds the dashboard to `127.0.0.1`. The demo publishes some ports on all
-  interfaces (Prometheus, Grafana, its databases); on GCP only the VPC firewall keeps them private, so add no
-  `0.0.0.0/0` rule. To show the dashboard to someone else, give them the tunnel command and IAP/SSH access.
+- Do not open backend ports to the internet. The app can change containers through the Docker socket, and
+  `compose.yaml` binds the dashboard to `127.0.0.1`. The demo publishes some ports on all interfaces (Prometheus,
+  Grafana, its databases); on GCP only the VPC firewall keeps them private, so add no `0.0.0.0/0` rule for them.
+  For private access, use the SSH tunnel command above. For a shareable public URL without SSH tunneling, the
+  dashboard supports an optional HTML login screen via `SRE_UI_USERNAME` and `SRE_UI_PASSWORD` (disabled by default
+  locally); put Caddy in front of `127.0.0.1:8501` for automatic HTTPS (e.g. via `sslip.io` or a custom domain)
+  and open only TCP `80` and `443` on the VM, keeping `8501`, `8090`, and `9090` private.
 - Traces from the containers are tagged `LANGFUSE_TRACING_ENVIRONMENT=production` (set it in `.env` to
   change), so in Langfuse they can be told apart from local test runs.
 - Cost: every model call is priced from LiteLLM's table and shown per case, per agent and in Langfuse. The quick
@@ -460,6 +471,7 @@ src/sre_triage/
   cases.py, adk_view.py   Case records and activity log (data/cases/); ADK session read-back
   config.py, cli.py, ui.py   Settings; terminal and Streamlit front ends
 services/crew_reviewer/   CrewAI review board served over A2A (own uv project and Dockerfile)
+services/wake_gate/       Scale-to-zero Cloud Run wake-on-demand gate for the GCP VM
 infra/sre/        Demo overlay: compose.sre.yaml, demo.sh, Prometheus rules, standard.json
 infra/otel-demo/  The OpenTelemetry Demo clone (created by demo.sh, not committed)
 runbooks/, seeds/ Runbooks the agents search; seed incidents for memory
@@ -479,5 +491,4 @@ data/             Cases, sessions, memory, evaluation output (not committed)
   latency noisy and can raise alerts on a healthy shop.
 - After a reboot only some demo containers come back. Run `infra/sre/demo.sh up` again. The baseline ignores
   the time the shop was not whole.
-- The cloud deployment has not been done yet (prepared: see Deployment on GCP).
 - The agents can only change what the six allowlisted actions allow, and only on the demo's containers.
